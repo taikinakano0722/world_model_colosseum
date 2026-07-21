@@ -1,3 +1,17 @@
+"""
+学習用環境と評価用環境を分けて回すループ。
+
+train.py との違いは、
+- 学習に使う replay_train
+- 評価に使う replay_eval
+- 学習用 driver_train
+- 評価用 driver_eval
+を分けて持つこと。
+
+これにより「学習中の方策」と「評価時の方策」を定期的に切り替えながら、
+train データと eval データを混ぜずに扱える。
+"""
+
 import collections
 from functools import partial as bind
 
@@ -15,6 +29,7 @@ def train_eval(
     make_stream,
     make_logger,
     args):
+  """学習しながら、一定間隔で評価も行う。"""
 
   agent = make_agent()
   replay_train = make_replay_train()
@@ -34,6 +49,7 @@ def train_eval(
   policy_fps = elements.FPS()
   train_fps = elements.FPS()
 
+  # 学習の回し方は train.py と同様だが、評価 driver は別に持つ。
   batch_steps = args.batch_size * args.batch_length
   should_train = elements.when.Ratio(args.train_ratio / batch_steps)
   should_log = elements.when.Clock(args.log_every)
@@ -42,6 +58,7 @@ def train_eval(
 
   @elements.timer.section('logfn')
   def logfn(tran, worker, mode):
+    # train / eval のどちらの driver から来た遷移かで集計先を切り替える。
     episodes = dict(train=train_episodes, eval=eval_episodes)[mode]
     epstats = dict(train=train_epstats, eval=eval_epstats)[mode]
     episode = episodes[worker]
@@ -69,6 +86,7 @@ def train_eval(
         result['reward_rate'] = (np.abs(rew[1:] - rew[:-1]) >= 0.01).mean()
       epstats.add(result)
 
+  # 学習用環境群。
   fns = [bind(make_env_train, i) for i in range(args.envs)]
   driver_train = embodied.Driver(fns, parallel=(not args.debug))
   driver_train.on_step(lambda tran, _: step.increment())
@@ -76,12 +94,14 @@ def train_eval(
   driver_train.on_step(replay_train.add)
   driver_train.on_step(bind(logfn, mode='train'))
 
+  # 評価用環境群。学習用とは別なので、評価時のスコアを汚さない。
   fns = [bind(make_env_eval, i) for i in range(args.eval_envs)]
   driver_eval = embodied.Driver(fns, parallel=(not args.debug))
   driver_eval.on_step(replay_eval.add)
   driver_eval.on_step(bind(logfn, mode='eval'))
   driver_eval.on_step(lambda tran, _: policy_fps.step())
 
+  # 学習・train report・eval report 用に別々のストリームを持つ。
   stream_train = iter(agent.stream(make_stream(replay_train, 'train')))
   stream_report = iter(agent.stream(make_stream(replay_train, 'report')))
   stream_eval = iter(agent.stream(make_stream(replay_eval, 'eval')))
@@ -91,6 +111,7 @@ def train_eval(
   carry_eval = agent.init_report(args.batch_size)
 
   def trainfn(tran, worker):
+    # 学習用 replay が十分たまるまで待つ。
     if len(replay_train) < args.batch_size * args.batch_length:
       return
     for _ in range(should_train(step)):
@@ -104,6 +125,7 @@ def train_eval(
   driver_train.on_step(trainfn)
 
   def reportfn(carry, stream):
+    # report は学習せずに追加メトリクスだけ計算する共通関数。
     agg = elements.Agg()
     for _ in range(args.report_batches):
       batch = next(stream)
@@ -129,6 +151,7 @@ def train_eval(
   while step < args.steps:
 
     if should_report(step):
+      # 評価タイミングでは、まず評価環境を数エピソード回してスコアを測る。
       print('Evaluation')
       driver_eval.reset(agent.init_policy)
       driver_eval(eval_policy, episodes=args.eval_eps)

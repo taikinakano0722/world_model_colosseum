@@ -1,3 +1,18 @@
+"""
+大きな実験向けの並列実行ループ。
+
+このファイルでは、学習を次の役割に分解して別プロセス/別スレッドで動かす。
+
+- actor   : 環境から観測を受け取り、agent.policy() で行動を返す
+- learner : Replay からバッチを引いて agent.train() を回す
+- replay  : 経験を保存し、学習用/評価用バッチを配る
+- logger  : すべての統計を集約して各出力先へ書く
+- env     : 実際の環境をステップするワーカー
+
+train.py より複雑だが、役割ごとに責務を分けているだけで、
+本質的なデータフローは「環境 → replay → learner → logger」と考えるとよい。
+"""
+
 import collections
 import threading
 import time
@@ -21,14 +36,19 @@ def combined(
     make_stream,
     make_logger,
     args):
+  """並列学習を構成する各ワーカーをまとめて起動する入口。"""
 
   if args.actor_batch <= 0:
+    # actor は複数環境をまとめて一度に policy に流す。
+    # 未指定なら envs の半分を1回で処理する。
     args = args.update(actor_batch=max(1, args.envs // 2))
   assert args.actor_batch <= args.envs, (args.actor_batch, args.envs)
   for key in ('actor_addr', 'replay_addr', 'logger_addr'):
     if '{auto}' in args[key]:
+      # 各サーバの通信ポートを自動採番する。
       args = args.update({key: args[key].format(auto=portal.free_port())})
 
+  # portal.Process に渡すため、生成関数は pickle 可能な byte 列にしておく。
   make_agent = cloudpickle.dumps(make_agent)
   make_replay_train = cloudpickle.dumps(make_replay_train)
   make_replay_eval = cloudpickle.dumps(make_replay_eval)
@@ -39,12 +59,15 @@ def combined(
 
   workers = []
   if args.agent_process:
+    # agent を別プロセスで分離するモード。
     workers.append(portal.Process(parallel_agent, make_agent, args))
   else:
+    # 軽量な設定では agent だけ同一プロセス内スレッドで動かす。
     workers.append(portal.Thread(parallel_agent, make_agent, args))
   workers.append(portal.Process(parallel_logger, make_logger, args))
 
   if not args.remote_envs:
+    # 環境ワーカー群。学習用 env と評価用 env を別々に起動する。
     for i in range(args.envs):
       workers.append(portal.Process(parallel_env, make_env_train, i, args))
     for i in range(args.envs, args.envs + args.eval_envs):
@@ -60,6 +83,7 @@ def combined(
 
 
 def parallel_agent(make_agent, args):
+  """actor スレッドと learner スレッドを同じ agent 上に立てる。"""
   if isinstance(make_agent, bytes):
     make_agent = cloudpickle.loads(make_agent)
   agent = make_agent()
@@ -72,10 +96,12 @@ def parallel_agent(make_agent, args):
 
 @elements.timer.section('actor')
 def parallel_actor(agent, barrier, args):
+  """環境ワーカーから観測を受け取り、行動を返すサーバ。"""
 
   islist = lambda x: isinstance(x, list)
   initial = agent.init_policy(args.actor_batch)
   initial = elements.tree.map(lambda x: x[0], initial, isleaf=islist)
+  # 各環境 ID ごとに「今の policy carry」を保持する。
   carries = collections.defaultdict(lambda: initial)
   barrier.wait()  # Do not collect data before learner restored checkpoint.
   fps = elements.FPS()
@@ -87,6 +113,7 @@ def parallel_actor(agent, barrier, args):
 
   @elements.timer.section('workfn')
   def workfn(obs):
+    # 複数環境ぶんの観測をまとめて受け取り、policy を一度呼ぶ。
     envid = obs.pop('envid')
     assert envid.shape == (args.actor_batch,)
     is_eval = obs.pop('is_eval')
@@ -109,6 +136,7 @@ def parallel_actor(agent, barrier, args):
 
   @elements.timer.section('donefn')
   def postfn(trans):
+    # 返した遷移を replay と logger に非同期送信する。
     logs = {k: v for k, v in trans.items() if k.startswith('log/')}
     trans = {k: v for k, v in trans.items() if not k.startswith('log/')}
     replay.add_batch(trans)
@@ -129,6 +157,7 @@ def parallel_actor(agent, barrier, args):
 
 @elements.timer.section('learner')
 def parallel_learner(agent, barrier, args):
+  """Replay からバッチを受け取り、勾配更新を回す学習側。"""
 
   agg = elements.Agg()
   usage = elements.Usage(**args.usage)
@@ -152,6 +181,7 @@ def parallel_learner(agent, barrier, args):
   replays = {}
   received = collections.defaultdict(int)
   def parallel_stream(source, prefetch=2):
+    # replay サーバへ sample を先読み要求して、学習が待ちにくいようにする。
     replay = portal.Client(args.replay_addr, f'LearnerReplay{source.title()}')
     replays[source] = replay
     call = getattr(replay, f'sample_batch_{source}')
@@ -164,6 +194,7 @@ def parallel_learner(agent, barrier, args):
       yield data
 
   def evaluate(stream):
+    # report/eval 用バッチに対して agent.report() を回す共通関数。
     carry = agent.init_report(args.batch_size)
     agg = elements.Agg()
     for _ in range(args.consec_report * args.report_batches):
@@ -181,7 +212,7 @@ def parallel_learner(agent, barrier, args):
   carry = agent.init_train(args.batch_size)
 
   while True:
-
+    # 学習側は「ひたすら batch を取り、train し、必要なら replay を更新する」を繰り返す。
     with elements.timer.section('batch_next'):
       batch = next(stream_train)
     with elements.timer.section('train_step'):
@@ -219,6 +250,7 @@ def parallel_learner(agent, barrier, args):
 
 
 def parallel_replay(make_replay_train, make_replay_eval, make_stream, args):
+  """Replay サーバ。環境からの insert と learner からの sample を仲介する。"""
   if isinstance(make_replay_train, bytes):
     make_replay_train = cloudpickle.loads(make_replay_train)
   if isinstance(make_replay_eval, bytes):
@@ -239,12 +271,14 @@ def parallel_replay(make_replay_train, make_replay_eval, make_stream, args):
   limit_agg = elements.Agg()
   active = elements.Counter()
 
+  # samples_per_insert によって「入れる量」と「学習で読む量」のバランスを取る。
   limiter = embodied.limiters.SamplesPerInsert(
       args.train_ratio / args.batch_length,
       tolerance=4 * args.batch_size,
       minsize=args.batch_size * replay_train.length)
 
   def add_batch(data):
+    # actor から来た複数環境ぶんの遷移を、env ごとに replay へ分解して入れる。
     active.increment()
     for i, envid in enumerate(data.pop('envid')):
       tran = {k: v[i] for k, v in data.items()}
@@ -263,6 +297,7 @@ def parallel_replay(make_replay_train, make_replay_eval, make_stream, args):
     return {}
 
   def sample_batch_train():
+    # learner 用の学習バッチ。取りすぎると insert が追いつかないので limiter で調整。
     active.increment()
     with elements.timer.section('replay_sample_wait'):
       for _ in range(args.batch_size):
@@ -276,6 +311,7 @@ def parallel_replay(make_replay_train, make_replay_eval, make_stream, args):
     return next(stream_train)
 
   def sample_batch_report():
+    # report 用は学習更新しないので単純に次のバッチを返す。
     active.increment()
     return next(stream_report)
 
@@ -316,6 +352,7 @@ def parallel_replay(make_replay_train, make_replay_eval, make_stream, args):
 
 @elements.timer.section('logger')
 def parallel_logger(make_logger, args):
+  """全ワーカーの統計を集約する中央 logger サーバ。"""
   if isinstance(make_logger, bytes):
     make_logger = cloudpickle.loads(make_logger)
 
@@ -337,11 +374,13 @@ def parallel_logger(make_logger, args):
 
   @elements.timer.section('addfn')
   def addfn(metrics):
+    # learner / replay / env などから直接送られる集計済み metrics。
     active.increment()
     logger.add(metrics)
 
   @elements.timer.section('tranfn')
   def tranfn(trans):
+    # actor から流れてくる生の遷移を、ここで episode 単位の統計にまとめる。
     active.increment()
     now = time.time()
     envid = trans.pop('envid')
@@ -415,6 +454,7 @@ def parallel_logger(make_logger, args):
 
 @elements.timer.section('env')
 def parallel_env(make_env, envid, args, is_eval=False):
+  """環境ワーカー1つ分。actor サーバと通信しながら env.step() を回す。"""
   if isinstance(make_env, bytes):
     make_env = cloudpickle.loads(make_env)
   assert envid >= 0, envid
@@ -436,6 +476,7 @@ def parallel_env(make_env, envid, args, is_eval=False):
   while True:
 
     if done:
+      # エピソード開始時はダミー行動 + reset=True で環境を立ち上げる。
       act = {k: v.sample() for k, v in env.act_space.items()}
       act['reset'] = True
       score, length = 0, 0
@@ -473,6 +514,7 @@ def parallel_env(make_env, envid, args, is_eval=False):
 
 
 def parallel_envs(make_env, make_env_eval, args):
+  """複数の環境ワーカーをまとめて起動するヘルパ。"""
   workers = []
   for i in range(args.envs):
     workers.append(portal.Process(parallel_env, make_env, i, args))

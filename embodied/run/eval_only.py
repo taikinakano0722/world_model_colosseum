@@ -1,3 +1,11 @@
+"""
+学習済みチェックポイントを読み込み、評価だけを行うループ。
+
+train.py から学習部分を取り除いたものと思えばよい。
+Replay や agent.train() は使わず、環境を回してスコアや各種統計を
+記録することに専念する。
+"""
+
 from collections import defaultdict
 from functools import partial as bind
 
@@ -7,6 +15,7 @@ import numpy as np
 
 
 def eval_only(make_agent, make_env, make_logger, args):
+  """保存済み agent を読み込み、評価専用で回す。"""
   assert args.from_checkpoint
 
   agent = make_agent()
@@ -25,6 +34,7 @@ def eval_only(make_agent, make_env, make_logger, args):
 
   @elements.timer.section('logfn')
   def logfn(tran, worker):
+    # train.py と同様、worker ごとのエピソード統計を集める。
     episode = episodes[worker]
     tran['is_first'] and episode.reset()
     episode.add('score', tran['reward'], agg='sum')
@@ -50,12 +60,14 @@ def eval_only(make_agent, make_env, make_logger, args):
         result['reward_rate'] = (np.abs(rew[1:] - rew[:-1]) >= 0.01).mean()
       epstats.add(result)
 
+  # 評価用環境を複数並列で回す。
   fns = [bind(make_env, i) for i in range(args.envs)]
   driver = embodied.Driver(fns, parallel=(not args.debug))
   driver.on_step(lambda tran, _: step.increment())
   driver.on_step(lambda tran, _: policy_fps.step())
   driver.on_step(logfn)
 
+  # 評価では replay は不要なので、agent だけをチェックポイントから復元する。
   cp = elements.Checkpoint()
   cp.agent = agent
   cp.load(args.from_checkpoint, keys=['agent'])
